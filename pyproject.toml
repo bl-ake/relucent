@@ -48,7 +48,7 @@ classifiers = [
 [project.optional-dependencies]
 torch = ["torch>=2.5.0"]
 dev = ["pytest>=9.0.2", "ruff", "basedpyright>=1.39.0"]
-docs = ["sphinx>=9.0.4", "sphinx-rtd-theme"]
+docs = ["sphinx>=9.0.4; python_version >= '3.13'", "sphinx-rtd-theme; python_version >= '3.13'"]
 
 [project.urls]
 Repository = "https://github.com/bl-ake/relucent"
