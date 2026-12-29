@@ -1,5 +1,6 @@
 """Tests for relucent.core.poly (Polyhedron, solve_radius)."""
 
+import itertools
 import pickle
 from collections.abc import Iterable
 
@@ -273,6 +274,55 @@ class TestPolyhedronCaching:
         quadrant = _data_cell([[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
         assert quadrant.finite is False
         assert quadrant.volume == float("inf") and quadrant.convex_hull is None
+
+    @pytest.mark.parametrize("dim", [2, 3])
+    def test_thin_cells_keep_every_vertex(self, dim: int):
+        """Qhull's rounding error can put a vertex of a thin cell outside one of the rows that meet there.
+
+        ``|x_1| + ... + |x_d| < 1`` cut by pairs of hyperplanes that nearly coincide: its cells must fill it.
+        """
+        gap = 1e-3 * np.arange(1, 2 * dim + 1).reshape(2, dim)  # x_k = -gap[0, k] and x_k = gap[1, k]
+        total = 0.0
+        for side in itertools.product((-1, 0, 1), repeat=dim):  # below, between or above the two hyperplanes of each axis
+            rows: list[list[float]] = []
+            normal, offset = np.zeros(dim), -1.0
+            for k, s in enumerate(side):
+                e = np.eye(dim)[k]
+                if s >= 0:
+                    rows.append([*-e, -gap[0, k]])
+                    normal, offset = normal + e, offset + gap[0, k]
+                else:
+                    rows.append([*e, gap[0, k]])
+                if s <= 0:
+                    rows.append([*e, -gap[1, k]])
+                    normal, offset = normal - e, offset + gap[1, k]
+                else:
+                    rows.append([*-e, gap[1, k]])
+            cell = _data_cell([*rows, [*normal, offset]])
+            assert cell.finite is True and cell.vertices is not None and cell.volume is not None
+            clipped = cell.bounded_vertices(10.0)
+            assert clipped is not None and len(cell.vertices) == len(clipped), side
+            total += cell.volume
+        rng = np.random.default_rng(0)
+        x = rng.uniform(-1.0, 1.0, (200_000, dim))
+        inside = (np.maximum(x + gap[0], 0) + np.maximum(gap[1] - x, 0)).sum(1) < 1
+        assert total == pytest.approx(2.0**dim * inside.mean(), rel=0.02)
+
+    def test_unbounded_cells_have_no_spurious_vertices(self):
+        quadrant = _data_cell([[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [-1.0, -1.0, 1.0]])  # x, y >= 0 and x + y >= 1
+        assert quadrant.finite is False and quadrant.vertices is not None
+        assert sorted(np.round(quadrant.vertices, 9).tolist()) == [[0.0, 1.0], [1.0, 0.0]]
+
+    def test_parallel_faces_have_no_vertex_at_infinity(self):
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+            # |y| <= 1, |z| <= 1, x >= 0 in rotated coordinates: a half-infinite prism with four vertices
+            normals = np.array([[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [-1, 0, 0]]) @ turn.T
+            prism = _data_cell(np.column_stack((normals, [-1.0, -1.0, -1.0, -1.0, 0.0])).tolist())
+            assert prism.finite is False and prism.vertices is not None
+            found = sorted(np.round(prism.vertices @ turn, 6).tolist())
+            assert np.allclose(found, [[0, y, z] for y in (-1, 1) for z in (-1, 1)], atol=1e-6)
 
     def test_qhull_runs_once(self, monkeypatch: pytest.MonkeyPatch):
         from relucent.geometry.calculations import compute_properties

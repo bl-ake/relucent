@@ -7,12 +7,13 @@ Functions here take a :class:`~relucent.core.poly.Polyhedron` instance; the clas
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
 import numpy as np
 from gurobipy import GRB, Env, Model
+from scipy.linalg import qr
 from scipy.spatial import ConvexHull, HalfspaceIntersection
 from tqdm.auto import tqdm
 
@@ -1840,6 +1841,31 @@ def _interval_endpoints(halfspaces: np.ndarray) -> np.ndarray:
     return np.array([[lower], [upper]], dtype=np.float64)
 
 
+def _is_vertex(halfspaces: np.ndarray, errors: np.ndarray, point: np.ndarray, active: Sequence[int], bounded: bool) -> bool:
+    """Whether a point from Qhull, where the rows ``active`` meet, is a vertex of the cell.
+
+    Qhull's rounding error can put a vertex outside a row by more than that row's own error, so when a row fails at
+    ``point`` it is tested again at the solution of the active rows, with the bound on its error. The active rows hold at
+    the vertex by definition and are not tested. For an unbounded cell Qhull also returns points that violate a row, and
+    points at infinity, where the active rows are dependent.
+    """
+    from relucent.core.errors import AmbiguousGeometryError
+
+    rounding = _rounding()
+    others = np.setdiff1d(np.arange(halfspaces.shape[0]), active)
+    if bounded and not np.any(rounding.classify_rows(halfspaces, errors, point, 0.0, rows=others) == 1):
+        return True
+    dim = halfspaces.shape[1] - 1
+    rows = np.asarray(active, dtype=np.intp)
+    if rows.size > dim:  # more rows than dimensions meet here: solve the best-conditioned ones
+        rows = rows[np.asarray(qr(halfspaces[rows, :-1].T, mode="r", pivoting=True)[-1])[:dim]]
+    try:
+        solution = rounding.solve_equalities(halfspaces, errors, rows)
+    except AmbiguousGeometryError:
+        return bounded  # dependent rows: a point at infinity, unless the cell is bounded
+    return solution is not None and not np.any(rounding.classify_rows(halfspaces, errors, *solution, rows=others) == 1)
+
+
 def compute_properties(poly: Polyhedron, qhull_mode: str | None = None) -> QhullGeometry:
     """Qhull geometry of a nonempty cell: halfspace intersection, vertices, convex hull, volume.
 
@@ -1874,7 +1900,7 @@ def compute_properties(poly: Polyhedron, qhull_mode: str | None = None) -> Qhull
     # which cannot exist when equality hyperplanes reduce the dimension.
     x0: np.ndarray | None = None
     null_basis: np.ndarray | None = None
-    projected_halfspaces = halfspaces
+    projected_halfspaces, projected_errors = halfspaces, errors
 
     if zero_indices_eff is not None and zero_indices_eff.size > 0:
         x0, null_basis, ineq_mask = _affine_null_basis(halfspaces, zero_indices_eff, errors=errors)
@@ -1888,6 +1914,7 @@ def compute_properties(poly: Polyhedron, qhull_mode: str | None = None) -> Qhull
         A_red = inequalities[:, :-1] @ null_basis
         b_red = inequalities[:, :-1] @ x0 + inequalities[:, -1:]
         projected_halfspaces = np.hstack((A_red, b_red))
+        projected_errors = _rounding().slice_error(inequalities, errors[ineq_mask], null_basis, x0)
 
     # Project interior point to reduced coordinates.
     interior_point = poly.interior_point
@@ -1912,23 +1939,21 @@ def compute_properties(poly: Polyhedron, qhull_mode: str | None = None) -> Qhull
     hs = _qhull_halfspace_intersection(projected_halfspaces, projected_interior_point, qhull_mode, poly.warnings)
     raw_vertices = hs.intersections  # in reduced coordinates when projected
 
-    # Remap to ambient coordinates for the trust filter and the returned vertices.
+    # Remap to ambient coordinates for the returned vertices.
     vertices = (null_basis @ raw_vertices.T + x0).T if null_basis is not None and x0 is not None else raw_vertices
 
-    trust_vertices = ~(np.isinf(vertices).any(axis=1) | np.isnan(vertices).any(axis=1))
-    # A Qhull vertex is kept unless some row is violated beyond that row's own float64 error
-    # there. (Qhull's own error is not bounded here; vertices and volume do not enter topology.)
-    trust_vertices_2 = np.array(
-        [not np.any(_rounding().classify_rows(halfspaces, errors, v, 0.0) == 1) for v in vertices[trust_vertices]],
-        dtype=bool,
-    )
-    kept_vertices = vertices[trust_vertices][trust_vertices_2]
+    finite = poly.finite
+    keep = [
+        bool(np.isfinite(v).all())
+        and _is_vertex(projected_halfspaces, projected_errors, v, active, bounded=finite is not False)
+        for v, active in zip(raw_vertices, hs.dual_facets, strict=True)
+    ]
+    kept_vertices = vertices[keep]
 
     # ConvexHull and volume are computed in the intrinsic (reduced) coordinates.
     # Using ambient-space vertices for non-maximal cells would produce a degenerate hull.
-    ch_vertices = raw_vertices[trust_vertices][trust_vertices_2] if null_basis is not None else kept_vertices
+    ch_vertices = raw_vertices[keep] if null_basis is not None else kept_vertices
 
-    finite = poly.finite
     if finite is False:
         return QhullGeometry(hs, kept_vertices, None, float("inf"))
     hull: ConvexHull | None = None
